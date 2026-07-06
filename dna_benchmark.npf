@@ -1,0 +1,153 @@
+%info
+Benchmark DNA Sequence Generation: PHP vs NGINX C Module
+
+%config
+var_names={REQUEST:Request/s,GEN_CONCURRENT:Number of concurrent requests,GEN_THREADS:Number of threads,KEEPALIVE:Keepalive enabled,NGINX_NWORKER:Number of nginx workers,NGINX_CONNECTIONS:Number of nginx connections,PHP_FCGI_CHILDREN:Number of php fcgi children,PHP_FCGI_MAX_REQUESTS:Number of php fcgi max requests,MODE_FILE:Module,NGINX_TCP_NODELAY:NGINX TCP No Delay,NGINX_TCP_NOPUSH:NGINX TCP No Push,NGINX_MULTI_ACCEPT:NGINX Multi Accept,NGINX_ACCEPT_MUTEX:NGINX Accept Mutex,NGINX_KEEPALIVE_REQUESTS:NGINX Keepalive Requests,DNA_LENGTH:DNA Length,SYSCTL_SOMAXCONN:OS Socket Backlog (somaxconn),SYSCTL_TCP_MAX_SYN_BACKLOG:OS TCP SYN Backlog,SYSCTL_TCP_TW_REUSE:OS TCP TIME_WAIT Reuse,SYSCTL_TCP_FIN_TIMEOUT:OS TCP FIN Timeout,SYSCTL_TCP_SLOW_START_AFTER_IDLE:OS TCP Slow Start After Idle,NGINX_NWORKER:Number of threads,LATENCY:Latency (s),LAT99:Tail latency (s),GEN_RATE:Generator RPS}
+var_format={THROUGHPUT:%d}
+var_unit={THROUGHPUT:MB/s}
+var_divider={THROUGHPUT:1000000}
+perf:graph_result_as_variable={PERF-(.*):PERF}
+cpu:var_sync={TLOAD,time}
+//cpu:time_sync={TLOAD,time}
+
+%variables
+DNA_LENGTH=1024
+dna:DNA_LENGTH=[4*65536#2]
+GEN_CONCURRENT=128
+GEN_THREADS=16
+GEN_RATE=-1
+GEN_TIME=10
+KEEPALIVE=0
+NGINX_NWORKER=[1-16]
+NGINX_CONNECTIONS=4096
+PHP_FCGI_CHILDREN=64
+PHP_FCGI_MAX_REQUESTS=500
+
+// NGINX tuning parameters
+NGINX_TCP_NODELAY=on
+NGINX_TCP_NOPUSH=off
+NGINX_MULTI_ACCEPT=on
+NGINX_ACCEPT_MUTEX=off
+NGINX_KEEPALIVE_REQUESTS=100
+
+// OS-level TCP tuning parameters
+SYSCTL_SOMAXCONN=65535
+SYSCTL_TCP_MAX_SYN_BACKLOG=65535
+SYSCTL_TCP_TW_REUSE=1
+SYSCTL_TCP_FIN_TIMEOUT=15
+SYSCTL_TCP_SLOW_START_AFTER_IDLE=1
+
+// Sweeps when tuning tags are active
+tune_nginx:NGINX_TCP_NODELAY={on,off}
+tune_nginx:NGINX_TCP_NOPUSH={on,off}
+tune_nginx:NGINX_MULTI_ACCEPT={on,off}
+tune_nginx:NGINX_ACCEPT_MUTEX={on,off}
+tune_nginx:NGINX_KEEPALIVE_REQUESTS={100,1000,10000}
+
+tune_tcp:SYSCTL_SOMAXCONN={128,1024,4096,65535}
+tune_tcp:SYSCTL_TCP_MAX_SYN_BACKLOG={512,1024,4096,65535}
+tune_tcp:SYSCTL_TCP_TW_REUSE={0,1}
+tune_tcp:SYSCTL_TCP_FIN_TIMEOUT={60,15}
+tune_tcp:SYSCTL_TCP_SLOW_START_AFTER_IDLE={1,0}
+
+php:MODE_FILE={dna.php:php}
+module:MODE_FILE={dna:c_module}
+both:MODE_FILE={dna.php:php,dna:c_module}
+
+tune:GEN_CONCURRENT=[1*128]
+tune:GEN_THREADS=[1*16]
+tune:KEEPALIVE={0,1}
+tune:NGINX_NWORKER=[1-16]
+tune:NGINX_CONNECTIONS=[16*65536]
+tune,php:PHP_FCGI_CHILDREN=[1*16]
+tune,php:PHP_FCGI_MAX_REQUESTS=[16*65536]
+
+functional:GEN_RATE=1
+functional:GEN_CONCURRENT=1
+functional:GEN_THREADS=1
+functional:KEEPALIVE=0
+functional:NGINX_NWORKER=1
+functional:NGINX_CONNECTIONS=16
+
+perf:PERF_SCRIPT_OPT=--cpu 0
+cpu:CPUMIN=0
+cpu:CPUSUM=1
+
+
+%require 
+test "$MODE_FILE" != "" || (echo "A mode must be set!" && exit 1)
+
+%late_variables
+HTTP_PORT=8188
+FILE_PATH=EXPAND(${MODE_FILE}?l=${DNA_LENGTH})
+
+%import@client wrk2 HTTP_PORT=8188 waitfor=SERVER_READY delay=2
+
+%sendfile@server php/dna.php
+%sendfile@server c_module/ngx_http_dna_module.c
+%sendfile@server c_module/config
+%sendfile@server setup.sh
+%sendfile@server nginx_build
+%sendfile@server fastcgi_params
+
+%script@server jinja autokill=false sudo=true critical=true
+killall nginx &> /dev/null || true
+killall php-cgi &> /dev/null || true
+sleep 1
+
+# Apply OS-level TCP tuning parameters
+sysctl -w net.core.somaxconn=$SYSCTL_SOMAXCONN || true
+sysctl -w net.ipv4.tcp_max_syn_backlog=$SYSCTL_TCP_MAX_SYN_BACKLOG || true
+sysctl -w net.ipv4.tcp_tw_reuse=$SYSCTL_TCP_TW_REUSE || true
+sysctl -w net.ipv4.tcp_fin_timeout=$SYSCTL_TCP_FIN_TIMEOUT || true
+sysctl -w net.ipv4.tcp_slow_start_after_idle=$SYSCTL_TCP_SLOW_START_AFTER_IDLE || true
+
+# Start PHP FastCGI processor
+{% if MODE_FILE == "dna.php" %}
+    echo "Launching PHP CGI"
+    ln -s ../php  &> /dev/null || true
+    export PHP_FCGI_CHILDREN=$PHP_FCGI_CHILDREN
+    export PHP_FCGI_MAX_REQUESTS=$PHP_FCGI_MAX_REQUESTS
+    nohup taskset -c 0-{{ NGINX_NWORKER - 1}}  php-cgi -b 127.0.0.1:9000 &
+    sleep 1
+{% endif %}
+
+mkdir -p logs
+taskset -c 0-{{ NGINX_NWORKER - 1}} 
+../nginx_build/sbin/nginx -c $(pwd)/nginx.conf -p $(pwd) || exit 1
+echo "EVENT SERVER_READY"
+
+%file@server nginx.conf
+    worker_processes $NGINX_NWORKER;
+    pid nginx.pid;
+    events {
+        worker_connections $NGINX_CONNECTIONS;
+        multi_accept $NGINX_MULTI_ACCEPT;
+        accept_mutex $NGINX_ACCEPT_MUTEX;
+    }
+    http {
+        keepalive_timeout $KEEPALIVE;
+        keepalive_requests $NGINX_KEEPALIVE_REQUESTS;
+        tcp_nodelay $NGINX_TCP_NODELAY;
+        tcp_nopush $NGINX_TCP_NOPUSH;
+        access_log off;
+        server {
+            listen 8188 reuseport;
+            root php;
+            
+            location /dna {
+                dna;
+            }
+
+            location ~ \.php$ {
+                fastcgi_pass 127.0.0.1:9000;
+                fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+                include ../fastcgi_params;
+            }
+        }
+    }
+
+%import graph-beautiful
+
+%cpu:import@server cpuload waitfor=SERVER_READY
+%perf:import@server perf-class waitfor=SERVER_READY

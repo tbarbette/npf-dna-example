@@ -1,0 +1,89 @@
+%info
+Benchmark DNA Sequence Generation: PHP vs NGINX C Module
+
+%config
+var_names={REQUEST:Request/s,THROUGHPUT:Throughput,GEN_CONCURRENT:Number of concurrent requests,GEN_THREADS:Number of threads,KEEPALIVE:Keepalive enabled,NGINX_NWORKER:Number of nginx workers,PHP_FCGI_CHILDREN:Number of php fcgi children,PHP_FCGI_MAX_REQUESTS:Number of php fcgi max requests,MODE_FILE:Module,NGINX_TCP_NODELAY:NGINX TCP No Delay,NGINX_TCP_NOPUSH:NGINX TCP No Push,NGINX_MULTI_ACCEPT:NGINX Multi Accept,NGINX_ACCEPT_MUTEX:NGINX Accept Mutex,NGINX_KEEPALIVE_REQUESTS:NGINX Keepalive Requests,DNA_LENGTH:DNA Length,SYSCTL_SOMAXCONN:OS Socket Backlog (somaxconn),SYSCTL_TCP_MAX_SYN_BACKLOG:OS TCP SYN Backlog,SYSCTL_TCP_TW_REUSE:OS TCP TIME_WAIT Reuse,SYSCTL_TCP_FIN_TIMEOUT:OS TCP FIN Timeout,SYSCTL_TCP_SLOW_START_AFTER_IDLE:OS TCP Slow Start After Idle,NGINX_NWORKER:Number of threads,LATENCY:Latency (s),LAT99:Tail latency (s),GEN_RATE:Generator RPS}
+var_format={THROUGHPUT:%d}
+var_unit={THROUGHPUT:MB/s}
+var_divider={THROUGHPUT:1000000}
+//graph_background=1
+//dna:var_log={THROUGHPUT}
+
+%variables
+DNA_LENGTH=1024
+dna:DNA_LENGTH=[64*32768#2]
+GEN_CONCURRENT=128
+GEN_THREADS=16
+GEN_RATE=-1
+GEN_TIME=10
+KEEPALIVE=0
+NGINX_NWORKER=1
+PHP_FCGI_CHILDREN=64
+PHP_FCGI_MAX_REQUESTS=500
+
+php:MODE_FILE={dna.php:php}
+module:MODE_FILE={dna:c_module}
+both:MODE_FILE={dna.php:php,dna:c_module}
+
+%require 
+test "$MODE_FILE" != "" || (echo "A mode must be set!" && exit 1)
+
+%late_variables
+HTTP_PORT=8188
+FILE_PATH=EXPAND(${MODE_FILE}?l=${DNA_LENGTH})
+
+%import@client wrk2 HTTP_PORT=8188 waitfor=SERVER_READY delay=2
+
+%sendfile@server php/dna.php
+%sendfile@server c_module/ngx_http_dna_module.c
+%sendfile@server c_module/config
+%sendfile@server setup.sh
+%sendfile@server nginx_build
+%sendfile@server fastcgi_params
+
+%script@server jinja autokill=false sudo=true critical=true
+killall nginx &> /dev/null || true
+killall php-cgi &> /dev/null || true
+sleep 1
+
+# Start PHP FastCGI processor
+{% if MODE_FILE == "dna.php" %}
+    echo "Launching PHP CGI"
+    ln -s ../php  &> /dev/null || true
+    export PHP_FCGI_CHILDREN=$PHP_FCGI_CHILDREN
+    export PHP_FCGI_MAX_REQUESTS=$PHP_FCGI_MAX_REQUESTS
+    nohup taskset -c 0-{{NGINX_NWORKER - 1}} php-cgi -b 127.0.0.1:9000 &
+    sleep 1
+{% endif %}
+
+mkdir -p logs
+taskset -c 0-{{NGINX_NWORKER - 1}} ../nginx_build/sbin/nginx -c $(pwd)/nginx.conf -p $(pwd) || exit 1
+echo "EVENT SERVER_READY"
+
+%file@server nginx.conf
+    worker_processes $NGINX_NWORKER;
+    pid nginx.pid;
+    events { worker_connections 4096; }
+    http {
+        keepalive_timeout $KEEPALIVE;
+        access_log off;
+        server {
+            listen 8188 reuseport;
+            root php;
+            
+            location /dna {
+                dna;
+            }
+
+            location ~ \.php$ {
+                fastcgi_pass 127.0.0.1:9000;
+                fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+                include ../fastcgi_params;
+            }
+        }
+    }
+
+%import graph-beautiful
+
+%cpu:import@server cpuload waitfor=SERVER_READY
+%perf:import@server perf-class waitfor=SERVER_READY
